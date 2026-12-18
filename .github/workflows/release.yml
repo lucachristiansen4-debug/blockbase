@@ -1,0 +1,44 @@
+name: Build and publish BlockBase
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: blockbase-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $base = [Version](Get-Content -LiteralPath VERSION -Raw).Trim()
+          if ($base.Build -lt 0) { throw 'VERSION muss drei Teile enthalten, zum Beispiel 1.1.0.' }
+          $patch = $base.Build + [int]$env:GITHUB_RUN_NUMBER
+          $releaseVersion = "$($base.Major).$($base.Minor).$patch"
+          .\BuildBlockBase.ps1 -Version $releaseVersion
+          "RELEASE_VERSION=$releaseVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "v$env:RELEASE_VERSION"
+          $releases = gh release list --json tagName --limit 100 | ConvertFrom-Json
+          if ($releases.tagName -contains $tag) {
+            gh release upload $tag .\BlockBase-Setup.exe --clobber
+          } else {
+            gh release create $tag .\BlockBase-Setup.exe --title "BlockBase $tag" --generate-notes
+          }
