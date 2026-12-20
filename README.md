@@ -9,7 +9,7 @@ BlockBase ist ein Launcher für Minecraft Java Edition. Er verwaltet getrennte I
 - Mods aktivieren oder deaktivieren und verfügbare Modrinth-Updates installieren
 - RAM pro Instanz festlegen
 - Instanzen sichern und aus einer Sicherung wiederherstellen
-- Minecraft Java mit dem offiziellen Microsoft-Konto starten
+- Minecraft Java mit dem offiziellen Microsoft-Konto starten; BlockBase-Profile werden nur vorübergehend angelegt und nach dem Schließen des Minecraft-Launchers entfernt
 - Neue BlockBase-Versionen über den Knopf **UPDATE** suchen und installieren
 - Fehlerberichte als überprüfbaren E-Mail-Entwurf vorbereiten, optional mit kurzem Logauszug
 

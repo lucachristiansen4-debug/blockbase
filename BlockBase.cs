@@ -19,9 +19,14 @@ using Microsoft.Win32;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         AppLog.Initialize();
+        if (args != null && args.Length == 3 && String.Equals(args[0], "--cleanup-profile", StringComparison.Ordinal))
+        {
+            LauncherProfileCleaner.Run(args[1], args[2]);
+            return;
+        }
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
         {
@@ -37,6 +42,148 @@ internal static class Program
         try { Application.Run(new LauncherForm()); }
         catch (Exception ex) { AppLog.Error("Launcher konnte nicht gestartet werden", ex); throw; }
         finally { AppLog.Info("BlockBase beendet."); }
+    }
+}
+
+internal static class LauncherProfileCleaner
+{
+    private static readonly string minecraftFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".minecraft");
+
+    public static void Run(string profileId, string instanceFolder)
+    {
+        Guid parsedId;
+        if (!Guid.TryParseExact(profileId, "N", out parsedId))
+        {
+            AppLog.Warning("Temporäres Minecraft-Profil hatte eine ungültige Kennung.");
+            return;
+        }
+        string expectedFolder;
+        try
+        {
+            expectedFolder = Path.GetFullPath(instanceFolder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string blockBaseInstances = Path.Combine(appData, "BlockBase", "instances");
+            string legacyInstances = Path.Combine(appData, "BlockStart", "instances");
+            if (!IsInside(expectedFolder, blockBaseInstances) && !IsInside(expectedFolder, legacyInstances))
+            {
+                AppLog.Warning("Temporäres Minecraft-Profil lag außerhalb des BlockBase-Instanzordners.");
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warning("Temporäres Minecraft-Profil hatte einen ungültigen Instanzordner: " + ex.GetType().Name);
+            return;
+        }
+
+        DateTime launchDeadline = DateTime.UtcNow.AddMinutes(2);
+        bool launcherSeen = false;
+        DateTime exitDeadline = DateTime.UtcNow.AddHours(8);
+        while (DateTime.UtcNow < exitDeadline)
+        {
+            bool running = IsMinecraftLauncherRunning();
+            if (running) launcherSeen = true;
+            else if (launcherSeen) break;
+            else if (DateTime.UtcNow >= launchDeadline)
+            {
+                AppLog.Warning("Minecraft Launcher wurde nach dem Start nicht erkannt; das Profil bleibt bis zum nächsten BlockBase-Start bestehen.");
+                return;
+            }
+            System.Threading.Thread.Sleep(1000);
+        }
+        if (IsMinecraftLauncherRunning())
+        {
+            AppLog.Warning("Minecraft Launcher blieb geöffnet; das Profil wird beim nächsten BlockBase-Start bereinigt.");
+            return;
+        }
+        if (!launcherSeen)
+        {
+            AppLog.Warning("Minecraft Launcher blieb geöffnet; das Profil wird beim nächsten BlockBase-Start bereinigt.");
+            return;
+        }
+        System.Threading.Thread.Sleep(1500);
+
+        string[] paths = {
+            Path.Combine(minecraftFolder, "launcher_profiles.json"),
+            Path.Combine(minecraftFolder, "launcher_profiles_microsoft_store.json")
+        };
+        foreach (string path in paths)
+        {
+            if (!File.Exists(path)) continue;
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                Dictionary<string, object> rootData = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
+                Dictionary<string, object> profiles = rootData != null && rootData.ContainsKey("profiles") ? rootData["profiles"] as Dictionary<string, object> : null;
+                object rawProfile;
+                if (profiles == null || !profiles.TryGetValue(profileId, out rawProfile)) continue;
+                Dictionary<string, object> profile = rawProfile as Dictionary<string, object>;
+                string profileFolder = profile == null ? null : GetValue(profile, "gameDir", "");
+                string profileName = profile == null ? null : GetValue(profile, "name", "");
+                if (!SamePath(profileFolder, expectedFolder) || String.IsNullOrWhiteSpace(profileName) || !profileName.StartsWith("BlockBase - ", StringComparison.Ordinal))
+                {
+                    AppLog.Warning("Minecraft-Profil wurde wegen abweichender Angaben nicht automatisch entfernt.");
+                    return;
+                }
+                profiles.Remove(profileId);
+                WriteProfiles(path, serializer.Serialize(rootData));
+                AppLog.Info("Temporäres Minecraft-Profil wurde nach dem Schließen des Launchers entfernt.");
+                return;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warning("Temporäres Minecraft-Profil konnte nicht entfernt werden: " + ex.GetType().Name);
+            }
+        }
+        AppLog.Warning("Temporäres Minecraft-Profil wurde nicht in der Launcher-Datei gefunden.");
+    }
+
+    private static bool IsMinecraftLauncherRunning()
+    {
+        string[] names = { "MinecraftLauncher", "Minecraft.Windows" };
+        foreach (string name in names)
+        {
+            Process[] processes = new Process[0];
+            try
+            {
+                processes = Process.GetProcessesByName(name);
+                if (processes.Length > 0) return true;
+            }
+            catch { }
+            finally { foreach (Process process in processes) process.Dispose(); }
+        }
+        return false;
+    }
+
+    private static bool IsInside(string path, string folder)
+    {
+        string root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return path.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool SamePath(string first, string second)
+    {
+        if (String.IsNullOrWhiteSpace(first) || String.IsNullOrWhiteSpace(second)) return false;
+        try { return String.Equals(Path.GetFullPath(first).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), Path.GetFullPath(second).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase); }
+        catch { return false; }
+    }
+
+    private static string GetValue(Dictionary<string, object> data, string key, string fallback)
+    {
+        object value;
+        return data != null && data.TryGetValue(key, out value) && value != null ? value.ToString() : fallback;
+    }
+
+    private static void WriteProfiles(string path, string json)
+    {
+        string temporary = path + ".blockbase.tmp";
+        try
+        {
+            File.WriteAllText(temporary, json, new UTF8Encoding(false));
+            if (File.Exists(path)) File.Replace(temporary, path, null);
+            else File.Move(temporary, path);
+        }
+        finally { if (File.Exists(temporary)) try { File.Delete(temporary); } catch { } }
     }
 }
 
@@ -322,6 +469,7 @@ internal sealed class LauncherForm : Form
                 catch (Exception entryError) { AppLog.Warning("Ungültiger oder nicht verwalteter Instanzeintrag wurde übersprungen: " + entryError.GetType().Name); }
             }
             NormalizeInstanceFolders();
+            RemoveManagedLauncherProfiles();
             foreach (GameInstance item in instances) instanceList.Items.Add(item);
             if (instanceList.Items.Count > 0) instanceList.SelectedIndex = 0;
         }
@@ -354,7 +502,6 @@ internal sealed class LauncherForm : Form
                 Directory.Move(item.Folder, target);
                 item.Folder = target;
                 changed = true;
-                try { AddInstallationProfile(item); } catch { }
             }
             catch (Exception ex) { AppLog.Warning("Ein Instanzordner konnte nicht automatisch umbenannt werden: " + ex.GetType().Name); status.Text = "Der Ordner von „" + item.Name + "“ konnte nicht umbenannt werden."; }
         }
@@ -496,7 +643,6 @@ internal sealed class LauncherForm : Form
                 if (dialog.SelectedLoader != "Vanilla") item.Version = InstallLoader(dialog.SelectedLoader, item.Version);
                 BusyIndicator.Update("Richte Instanzdateien ein …");
                 Directory.CreateDirectory(Path.Combine(item.Folder, "mods"));
-                AddInstallationProfile(item);
                 instances.Add(item);
                 SaveInstances();
                 instanceList.Items.Add(item);
@@ -638,7 +784,6 @@ internal sealed class LauncherForm : Form
             }
 
             BusyIndicator.Update("Speichere Modpack-Instanz …");
-            AddInstallationProfile(item);
             instances.Add(item);
             SaveInstances();
             instanceList.Items.Add(item);
@@ -1186,8 +1331,51 @@ internal sealed class LauncherForm : Form
         Dictionary<string, object> rootData = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
         Dictionary<string, object> profiles = rootData.ContainsKey("profiles") ? rootData["profiles"] as Dictionary<string, object> : null;
         if (profiles == null || !profiles.ContainsKey(item.ProfileId)) return;
+        Dictionary<string, object> profile = profiles[item.ProfileId] as Dictionary<string, object>;
+        if (profile == null || !SameFolder(GetValue(profile, "gameDir", ""), item.Folder) || !GetValue(profile, "name", "").StartsWith("BlockBase - ", StringComparison.Ordinal))
+        {
+            AppLog.Warning("Minecraft-Profil wurde wegen abweichender Angaben nicht automatisch entfernt.");
+            return;
+        }
         profiles.Remove(item.ProfileId);
         WriteLauncherProfiles(path, serializer.Serialize(rootData));
+    }
+
+    private void RemoveManagedLauncherProfiles()
+    {
+        if (instances.Count == 0 || IsMinecraftRunning()) return;
+        int removed = 0;
+        foreach (GameInstance item in instances)
+        {
+            try
+            {
+                string path = GetLauncherProfilesPath();
+                if (path == null) return;
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                Dictionary<string, object> rootData = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
+                Dictionary<string, object> profiles = rootData.ContainsKey("profiles") ? rootData["profiles"] as Dictionary<string, object> : null;
+                object raw;
+                if (profiles == null || !profiles.TryGetValue(item.ProfileId, out raw)) continue;
+                Dictionary<string, object> profile = raw as Dictionary<string, object>;
+                if (profile == null || !SameFolder(GetValue(profile, "gameDir", ""), item.Folder) || !GetValue(profile, "name", "").StartsWith("BlockBase - ", StringComparison.Ordinal))
+                {
+                    AppLog.Warning("Ein Minecraft-Profil wurde wegen abweichender Angaben nicht automatisch entfernt.");
+                    continue;
+                }
+                profiles.Remove(item.ProfileId);
+                WriteLauncherProfiles(path, serializer.Serialize(rootData));
+                removed++;
+            }
+            catch (Exception ex) { AppLog.Warning("Veraltetes Minecraft-Profil konnte nicht entfernt werden: " + ex.GetType().Name); }
+        }
+        if (removed > 0) AppLog.Info("Veraltete BlockBase-Profile aus dem Minecraft Launcher entfernt: " + removed + ".");
+    }
+
+    private static bool SameFolder(string first, string second)
+    {
+        if (String.IsNullOrWhiteSpace(first) || String.IsNullOrWhiteSpace(second)) return false;
+        try { return String.Equals(Path.GetFullPath(first).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), Path.GetFullPath(second).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase); }
+        catch { return false; }
     }
 
     private void WriteLauncherProfiles(string path, string json)
@@ -1222,7 +1410,6 @@ internal sealed class LauncherForm : Form
             try
             {
                 item.MemoryGb = dialog.MemoryGb;
-                AddInstallationProfile(item);
                 SaveInstances();
                 UpdateDetails();
                 status.Text = "Für „" + item.Name + "“ sind jetzt " + item.MemoryGb + " GB RAM eingestellt.";
@@ -1231,7 +1418,6 @@ internal sealed class LauncherForm : Form
             catch (Exception ex)
             {
                 item.MemoryGb = oldMemory;
-                try { AddInstallationProfile(item); } catch (Exception profileError) { AppLog.Warning("Die vorherige RAM-Einstellung konnte nicht erneut in das Minecraft-Profil geschrieben werden: " + profileError.GetType().Name); }
                 AppLog.Error("RAM-Einstellung konnte nicht gespeichert werden", ex);
                 MessageBox.Show("Die Einstellung konnte nicht gespeichert werden.\n\n" + ex.Message, "BlockBase", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
@@ -1704,7 +1890,6 @@ internal sealed class LauncherForm : Form
                     MessageBox.Show("Die Sicherung enthält ungültige Instanzdaten.", "BlockBase", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
-                bool profileAdded = false;
                 bool instanceAdded = false;
                 try
                 {
@@ -1742,8 +1927,6 @@ internal sealed class LauncherForm : Form
                             }
                         }
                     }
-                    AddInstallationProfile(item);
-                    profileAdded = true;
                     instances.Add(item);
                     instanceAdded = true;
                     SaveInstances();
@@ -1763,7 +1946,6 @@ internal sealed class LauncherForm : Form
                         instanceList.Items.Remove(item);
                         try { SaveInstances(); } catch (Exception saveError) { AppLog.Warning("Instanzliste konnte nach fehlgeschlagener Wiederherstellung nicht bereinigt werden: " + saveError.GetType().Name); }
                     }
-                    if (profileAdded) try { RemoveInstallationProfile(item); } catch (Exception profileError) { AppLog.Warning("Unvollständiges Minecraft-Profil konnte nicht entfernt werden: " + profileError.GetType().Name); }
                     if (Directory.Exists(item.Folder))
                     {
                         try { EnsureManagedInstanceFolder(item.Folder); EnsureNoReparsePointsUnder(item.Folder); Directory.Delete(item.Folder, true); }
@@ -1908,6 +2090,8 @@ internal sealed class LauncherForm : Form
             MessageBox.Show("Wähle zuerst eine Instanz aus oder erstelle links eine neue.", "Keine Instanz ausgewählt", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
+        bool temporaryProfileAdded = false;
+        bool launcherOpened = false;
         try
         {
             EnsureManagedInstanceFolder(item.Folder);
@@ -1922,6 +2106,7 @@ internal sealed class LauncherForm : Form
             BusyIndicator.Show("Bereite „" + item.Name + "“ zum Starten vor …");
             Cursor = Cursors.WaitCursor;
             AddInstallationProfile(item);
+            temporaryProfileAdded = true;
             BusyIndicator.Update("Prüfe und verschiebe Welten in die Instanz …");
             List<string> migrationFailures;
             int movedWorlds = MoveDefaultWorldsToInstance(item, out migrationFailures);
@@ -1930,7 +2115,10 @@ internal sealed class LauncherForm : Form
                 Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = "shell:AppsFolder\\" + launcher.Substring(6), UseShellExecute = true });
             else
                 Process.Start(new ProcessStartInfo { FileName = launcher, UseShellExecute = true });
-            status.Text = (movedWorlds > 0 ? movedWorlds + " Welt(en) nach BlockBase verschoben. " : "") + "Wähle im Minecraft Launcher „BlockBase - " + item.Name + "“.";
+            launcherOpened = true;
+            ScheduleProfileCleanup(item);
+            temporaryProfileAdded = false;
+            status.Text = (movedWorlds > 0 ? movedWorlds + " Welt(en) nach BlockBase verschoben. " : "") + "Wähle im Minecraft Launcher „BlockBase - " + item.Name + "“. Das Profil wird nach dem Schließen wieder entfernt.";
             AppLog.Info("Minecraft Launcher wurde für eine BlockBase-Instanz geöffnet. Verschobene Welten: " + movedWorlds + ".");
             if (migrationFailures.Count > 0)
             {
@@ -1938,8 +2126,32 @@ internal sealed class LauncherForm : Form
                 MessageBox.Show("Einige Welten konnten nicht verschoben werden. Sie sind weiterhin im normalen Minecraft-Speicher:\n\n" + String.Join("\n", migrationFailures.Take(8).ToArray()), "Welten teilweise verschoben", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
-        catch (Exception ex) { AppLog.Error("Minecraft Java Launcher konnte nicht geöffnet werden", ex); MessageBox.Show("Der Java Launcher konnte nicht geöffnet werden.\n\n" + ex.Message, "BlockBase", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex)
+        {
+            if (temporaryProfileAdded && !launcherOpened)
+                try { RemoveInstallationProfile(item); } catch (Exception profileError) { AppLog.Warning("Temporäres Minecraft-Profil konnte nach einem Startfehler nicht entfernt werden: " + profileError.GetType().Name); }
+            AppLog.Error("Minecraft Java Launcher konnte nicht geöffnet werden", ex);
+            MessageBox.Show("Der Java Launcher konnte nicht geöffnet werden.\n\n" + ex.Message, "BlockBase", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
         finally { BusyIndicator.Hide(); Cursor = Cursors.Default; }
+    }
+
+    private void ScheduleProfileCleanup(GameInstance item)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = Application.ExecutablePath,
+                Arguments = "--cleanup-profile " + item.ProfileId + " \"" + item.Folder + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath)
+            });
+            AppLog.Info("Bereinigung des temporären Minecraft-Profils wurde vorgemerkt.");
+        }
+        catch (Exception ex) { AppLog.Warning("Bereinigung des temporären Minecraft-Profils konnte nicht vorgemerkt werden: " + ex.GetType().Name); }
     }
 
     private int MoveDefaultWorldsToInstance(GameInstance item, out List<string> failures)
