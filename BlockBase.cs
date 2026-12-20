@@ -77,6 +77,18 @@ internal static class AppLog
         }
     }
 
+    public static string GetRecentExcerpt(int maximumCharacters)
+    {
+        try
+        {
+            if (!File.Exists(logFile)) return "(Noch kein Launcher-Log vorhanden.)";
+            string value = File.ReadAllText(logFile, Encoding.UTF8);
+            if (value.Length > maximumCharacters) value = "…\r\n" + value.Substring(value.Length - maximumCharacters);
+            return value;
+        }
+        catch { return "(Der Launcher-Logauszug konnte nicht gelesen werden.)"; }
+    }
+
     private static void Write(string level, string message, string detail)
     {
         lock (sync)
@@ -135,6 +147,7 @@ internal sealed class LauncherForm : Form
 {
     internal const string CurrentVersion = BuildVersion.Version;
     private const string DefaultUpdateRepository = "lucachristiansen4-debug/blockbase";
+    private const string BugReportEmail = "lucachristiansen4@gmail.com";
     private const string UpdateRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BlockBase";
     private const int MaxInstanceRecords = 1000;
     private const int MaxPackEntries = 20000;
@@ -183,16 +196,12 @@ internal sealed class LauncherForm : Form
         header.Controls.Add(new Label { Text = "BLOCKBASE", Font = new Font("Segoe UI", 20F, FontStyle.Bold), AutoSize = true, Location = new Point(99, 23) });
         header.Controls.Add(new Label { Text = "BlockBase " + CurrentVersion + "  ·  Minecraft Java Edition  ·  Instanzen & Mods", Font = new Font("Segoe UI", 10F), ForeColor = muted, AutoSize = true, Location = new Point(101, 63) });
         header.Controls.Add(new Label { Text = "Zum Spielen brauchst du ein Microsoft-Konto mit Zugriff auf Java Edition.", Font = new Font("Segoe UI", 8.5F), ForeColor = Color.FromArgb(204, 213, 216), AutoSize = true, Location = new Point(101, 84) });
-        Button logs = MakeButton("LOGS", Color.FromArgb(54, 65, 72), Color.White, 88, 32);
-        logs.Location = new Point(788, 40);
-        logs.Click += delegate { AppLog.OpenFolder(); };
-        header.Controls.Add(logs);
-        Button updates = MakeButton("UPDATE", green, bg, 108, 32);
-        updates.Location = new Point(548, 40);
+        Button updates = MakeButton("UPDATE", green, bg, 92, 32);
+        updates.Location = new Point(520, 40);
         updates.Click += delegate { CheckForUpdates(); };
         header.Controls.Add(updates);
-        Button instanceTools = MakeButton("INSTANZ", Color.FromArgb(54, 65, 72), Color.White, 108, 32);
-        instanceTools.Location = new Point(668, 40);
+        Button instanceTools = MakeButton("INSTANZ", Color.FromArgb(54, 65, 72), Color.White, 100, 32);
+        instanceTools.Location = new Point(622, 40);
         header.Controls.Add(instanceTools);
         ContextMenuStrip instanceMenu = new ContextMenuStrip();
         instanceMenu.Items.Add("Instanz sichern …", null, delegate { BackupSelectedInstance(); });
@@ -201,6 +210,17 @@ internal sealed class LauncherForm : Form
         instanceMenu.Items.Add("RAM einstellen …", null, delegate { ConfigureSelectedInstance(); });
         instanceMenu.Items.Add("Mods verwalten …", null, delegate { ManageSelectedMods(); });
         instanceTools.Click += delegate { instanceMenu.Show(instanceTools, new Point(0, instanceTools.Height)); };
+        Button help = MakeButton("HILFE", Color.FromArgb(54, 65, 72), Color.White, 70, 32);
+        help.Location = new Point(732, 40);
+        ContextMenuStrip helpMenu = new ContextMenuStrip();
+        helpMenu.Items.Add("Fehler melden …", null, delegate { ReportBug(); });
+        helpMenu.Items.Add("Log-Ordner öffnen", null, delegate { AppLog.OpenFolder(); });
+        help.Click += delegate { helpMenu.Show(help, new Point(0, help.Height)); };
+        header.Controls.Add(help);
+        Button reportBug = MakeButton("MELDEN", Color.FromArgb(54, 65, 72), Color.White, 70, 32);
+        reportBug.Location = new Point(812, 40);
+        reportBug.Click += delegate { ReportBug(); };
+        header.Controls.Add(reportBug);
 
         Controls.Add(new Label { Text = "DEINE INSTANZEN", Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), ForeColor = green, AutoSize = true, Location = new Point(29, 133) });
         instanceList = new ListBox { Location = new Point(29, 160), Size = new Size(260, 359), BackColor = panel, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 11F), IntegralHeight = false };
@@ -1304,6 +1324,48 @@ internal sealed class LauncherForm : Form
         }
     }
 
+    private void ReportBug()
+    {
+        GameInstance item = Selected;
+        using (BugReportForm dialog = new BugReportForm())
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            StringBuilder body = new StringBuilder();
+            body.AppendLine("BlockBase-Fehlerbericht");
+            body.AppendLine("Version: " + CurrentVersion);
+            body.AppendLine("Windows: " + Environment.OSVersion.VersionString);
+            if (item != null)
+            {
+                body.AppendLine("Instanz: " + item.Name);
+                body.AppendLine("Minecraft: " + item.Version);
+            }
+            body.AppendLine();
+            body.AppendLine("Beschreibung:");
+            body.AppendLine(dialog.Description.Trim());
+            if (dialog.IncludeLog)
+            {
+                body.AppendLine();
+                body.AppendLine("Letzter Launcher-Logauszug:");
+                body.AppendLine(AppLog.GetRecentExcerpt(1200));
+            }
+
+            string subject = "BlockBase-Fehlerbericht · " + CurrentVersion;
+            string mailto = "mailto:" + BugReportEmail + "?subject=" + Uri.EscapeDataString(subject) + "&body=" + Uri.EscapeDataString(body.ToString());
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = mailto, UseShellExecute = true });
+                status.Text = "E-Mail-Entwurf geöffnet. Prüfe ihn und sende ihn mit deinem Mailprogramm ab.";
+                AppLog.Info("Ein Fehlerbericht wurde als E-Mail-Entwurf vorbereitet.");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("E-Mail-Entwurf konnte nicht geöffnet werden", ex);
+                try { Clipboard.SetText(body.ToString()); } catch { }
+                MessageBox.Show("Das E-Mail-Programm konnte nicht geöffnet werden. Der Bericht wurde in die Zwischenablage kopiert.\n\nEmpfänger: " + BugReportEmail, "Fehlerbericht kopiert", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+    }
+
     private string ReadUpdateRepository()
     {
         string path = Path.Combine(root, "update-source.txt");
@@ -2116,6 +2178,46 @@ internal sealed class UpdateSourceForm : Form
             catch (Exception ex) { errorLabel.Text = ex.Message; }
         };
         Controls.Add(cancel); Controls.Add(save); AcceptButton = save; CancelButton = cancel;
+    }
+}
+
+internal sealed class BugReportForm : Form
+{
+    private TextBox descriptionBox;
+    private CheckBox logBox;
+    public string Description { get { return descriptionBox.Text; } }
+    public bool IncludeLog { get { return logBox.Checked; } }
+
+    public BugReportForm()
+    {
+        Text = "Fehler melden";
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(520, 365);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false;
+        BackColor = Color.FromArgb(18, 22, 27); ForeColor = Color.White;
+        Font = new Font("Segoe UI", 9.5F);
+        Controls.Add(new Label { Text = "FEHLER MELDEN", Font = new Font("Segoe UI", 14F, FontStyle.Bold), ForeColor = Color.FromArgb(111, 213, 133), AutoSize = true, Location = new Point(24, 18) });
+        Controls.Add(new Label { Text = "Beschreibe kurz, was passiert ist und was du erwartet hast.", AutoSize = true, Location = new Point(26, 54), ForeColor = Color.FromArgb(205, 214, 218) });
+        descriptionBox = new TextBox { Multiline = true, MaxLength = 2000, ScrollBars = ScrollBars.Vertical, Location = new Point(27, 82), Size = new Size(466, 173), BackColor = Color.FromArgb(29, 35, 42), ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
+        Controls.Add(descriptionBox);
+        logBox = new CheckBox { Text = "Letzten kurzen Launcher-Logauszug in den Entwurf aufnehmen", Checked = true, AutoSize = true, Location = new Point(28, 268), ForeColor = Color.FromArgb(210, 218, 222) };
+        Controls.Add(logBox);
+        Controls.Add(new Label { Text = "Es öffnet sich ein E-Mail-Entwurf. Du kannst alles prüfen und selbst absenden.", AutoSize = true, Location = new Point(28, 294), ForeColor = Color.FromArgb(156, 169, 177), Font = new Font("Segoe UI", 8F) });
+        Button cancel = new Button { Text = "Abbrechen", DialogResult = DialogResult.Cancel, Location = new Point(283, 324), Size = new Size(96, 31), BackColor = Color.FromArgb(54, 65, 72), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+        Button prepare = new Button { Text = "E-Mail öffnen", Location = new Point(390, 324), Size = new Size(103, 31), BackColor = Color.FromArgb(111, 213, 133), ForeColor = Color.FromArgb(18, 22, 27), FlatStyle = FlatStyle.Flat };
+        prepare.Click += delegate
+        {
+            if (String.IsNullOrWhiteSpace(descriptionBox.Text))
+            {
+                MessageBox.Show("Schreib bitte kurz dazu, was passiert ist.", "Beschreibung fehlt", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                descriptionBox.Focus();
+                return;
+            }
+            DialogResult = DialogResult.OK;
+            Close();
+        };
+        Controls.Add(cancel); Controls.Add(prepare); AcceptButton = prepare; CancelButton = cancel;
     }
 }
 
